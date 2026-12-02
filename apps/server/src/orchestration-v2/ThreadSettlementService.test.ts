@@ -583,6 +583,8 @@ interface HarnessOptions {
   readonly snapshot: SettlementSnapshot;
   readonly settings?: ContractServerSettings;
   readonly branchPullRequest?: GitManager.GitManager["Service"]["branchPullRequest"];
+  readonly localStatus?: GitManager.GitManager["Service"]["localStatus"];
+  readonly remoteStatus?: GitManager.GitManager["Service"]["remoteStatus"];
   readonly pullRequestSummary?: PullRequestService.PullRequestService["Service"]["summary"];
   readonly existingWorktreePaths?: ReadonlyArray<string>;
   readonly unreadablePaths?: ReadonlyArray<string>;
@@ -756,6 +758,26 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     Layer.mock(GitManager.GitManager)({
       branchPullRequest,
       invalidateStatus: (cwd) => Ref.update(invalidatedCwds, (cwds) => [...cwds, cwd]),
+      invalidateLocalStatus: () => Effect.void,
+      localStatus: (input, localOptions) =>
+        options.localStatus?.(input, localOptions) ??
+        Effect.succeed({
+          isRepo: true,
+          hasPrimaryRemote: true,
+          isDefaultRef: false,
+          refName: "feature",
+          hasWorkingTreeChanges: false,
+          workingTree: { files: [], insertions: 0, deletions: 0 },
+        }),
+      remoteStatus: (input, remoteOptions) =>
+        options.remoteStatus?.(input, remoteOptions) ??
+        Effect.succeed({
+          hasUpstream: false,
+          aheadCount: 0,
+          behindCount: 0,
+          aheadOfDefaultCount: 0,
+          pr: null,
+        }),
     }),
     Layer.mock(PullRequestService.PullRequestService)({
       summary: pullRequestSummary,
@@ -1634,6 +1656,93 @@ describe("ThreadSettlementServiceV2 worker", () => {
         ]);
       }).pipe(Effect.provide(fixture.layer));
     }),
+  );
+
+  it.effect(
+    "auto-settles a merged PR with a clean worktree, but skips a dirty or unmerged worktree",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([
+            makeThread("clean-merged", {
+              branch: "feat/clean-merged",
+              worktreePath: "/worktrees/clean-merged",
+              latestUserMessageAt: DateTime.makeUnsafe("2026-08-27T00:00:00.000Z"),
+            }),
+            makeThread("dirty-merged", {
+              branch: "feat/dirty-merged",
+              worktreePath: "/worktrees/dirty-merged",
+              latestUserMessageAt: DateTime.makeUnsafe("2026-08-27T00:00:00.000Z"),
+            }),
+            makeThread("unmerged-inactive", {
+              branch: "feat/unmerged-inactive",
+              worktreePath: "/worktrees/unmerged-inactive",
+              latestUserMessageAt: DateTime.makeUnsafe("2026-08-01T00:00:00.000Z"),
+            }),
+          ]),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            sidebarAutoSettleOnMerge: true,
+            sidebarAutoSettleAfterDays: 7,
+          },
+          existingWorktreePaths: [
+            "/worktrees/clean-merged",
+            "/worktrees/clean-merged/.git",
+            "/worktrees/dirty-merged",
+            "/worktrees/dirty-merged/.git",
+            "/worktrees/unmerged-inactive",
+            "/worktrees/unmerged-inactive/.git",
+          ],
+          branchPullRequest: (input) =>
+            input.branch === "feat/clean-merged" || input.branch === "feat/dirty-merged"
+              ? Effect.succeed({
+                  ...makeBranchPullRequest("merged"),
+                  headRef: input.branch,
+                })
+              : Effect.succeed(null),
+          localStatus: (input) =>
+            Effect.succeed({
+              isRepo: true,
+              hasPrimaryRemote: true,
+              isDefaultRef: false,
+              refName: "feat",
+              hasWorkingTreeChanges: input.cwd === "/worktrees/dirty-merged",
+              workingTree:
+                input.cwd === "/worktrees/dirty-merged"
+                  ? {
+                      files: [{ path: "dirty.ts", insertions: 2, deletions: 0 }],
+                      insertions: 2,
+                      deletions: 0,
+                    }
+                  : { files: [], insertions: 0, deletions: 0 },
+            }),
+          remoteStatus: (input) =>
+            Effect.succeed({
+              hasUpstream: false,
+              aheadCount:
+                input.cwd === "/worktrees/unmerged-inactive" ||
+                input.cwd === "/worktrees/clean-merged"
+                  ? 2
+                  : 0,
+              behindCount: 0,
+              aheadOfDefaultCount:
+                input.cwd === "/worktrees/unmerged-inactive" ||
+                input.cwd === "/worktrees/clean-merged"
+                  ? 2
+                  : 0,
+              pr: null,
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const reactor = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(reactor, fixture.activation, fixture.snapshotReads);
+          expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+            ThreadId.make("clean-merged"),
+          ]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
   );
 
   it.effect("reevaluates immediately after a pull request merge", () =>
