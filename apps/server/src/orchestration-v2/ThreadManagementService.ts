@@ -47,6 +47,7 @@ import {
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -77,6 +78,10 @@ import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import {
+  WorktreeSettleGuard,
+  layerWorktreeSettleGuardNoop,
+} from "../workspace/worktreeSettleGuard.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -521,11 +526,13 @@ export interface ThreadManagementServiceShape {
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
     readonly runId: RunId;
+    readonly force?: boolean;
   }) => Effect.Effect<void, ThreadManagementFailure>;
   readonly settleThread: (input: {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly byOwnAgent: boolean;
+    readonly force?: boolean;
   }) => Effect.Effect<
     { readonly sequence: number } | { readonly settlesWhenTurnEnds: true },
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -641,6 +648,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const worktreeSettleGuard = yield* WorktreeSettleGuard;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -836,9 +844,54 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const hasMergedPullRequestForSettle = (
+    pullRequests: OrchestrationV2ThreadProjection["thread"]["pullRequests"],
+  ): boolean => {
+    const links = visibleThreadPullRequests(pullRequests ?? []);
+    if (links.length === 0) return false;
+    if (links.some((link) => link.snapshot === null || link.snapshot.state === "open")) {
+      return false;
+    }
+    return links.some((link) => link.snapshot?.state === "merged");
+  };
+
+  const assertSettleWorktreeClean = (command: OrchestrationV2ServerCommand) => {
+    if (command.type !== "thread.settle" || command.force === true) {
+      return Effect.void;
+    }
+    return Effect.gen(function* () {
+      if (yield* hasReceipt(command.commandId)) return;
+      const { thread } = yield* orchestrator.getThreadRecords(command.threadId, []);
+      if (
+        thread.deletedAt !== null ||
+        thread.worktreePath == null ||
+        thread.settledOverride === "settled"
+      ) {
+        return;
+      }
+      yield* worktreeSettleGuard
+        .assertCanSettle({
+          threadId: command.threadId,
+          worktreePath: thread.worktreePath,
+          mergedPullRequest: hasMergedPullRequestForSettle(thread.pullRequests),
+        })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new Orchestrator.OrchestratorCommandRejectedError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: error.message,
+              }),
+          ),
+        );
+    });
+  };
+
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
     ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
+      Effect.andThen(assertSettleWorktreeClean(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
 
@@ -1343,12 +1396,14 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`server:settle-after-run:${input.runId}:${sequence}`),
         threadId: input.threadId,
         expectedLatestRunId: latest.id,
+        ...(input.force === undefined ? {} : { force: input.force }),
       }).pipe(
         Effect.as(true),
         // A notification can start between the projection read and the guarded dispatch.
         Effect.catchTags({
           OrchestratorDispatchError: () => Effect.succeed(false),
           OrchestratorCommandPreviouslyRejectedError: () => Effect.succeed(false),
+          OrchestratorCommandRejectedError: () => Effect.succeed(true),
         }),
       );
     });
@@ -1373,10 +1428,33 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
+      if (
+        input.force !== true &&
+        shell.worktreePath !== null &&
+        shell.settledOverride !== "settled"
+      ) {
+        yield* worktreeSettleGuard
+          .assertCanSettle({
+            threadId: shell.id,
+            worktreePath: shell.worktreePath,
+            mergedPullRequest: hasMergedPullRequestForSettle(shell.pullRequests),
+          })
+          .pipe(
+            Effect.mapError(
+              (error) =>
+                new Orchestrator.OrchestratorCommandRejectedError({
+                  commandId: input.commandId,
+                  commandType: "thread.settle",
+                  cause: error.message,
+                }),
+            ),
+          );
+      }
       yield* settleAfterRun({
         projectId: shell.projectId,
         threadId: shell.id,
         runId: shell.activeRunId,
+        ...(input.force === undefined ? {} : { force: input.force }),
       }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
       return { settlesWhenTurnEnds: true } as const;
     }
@@ -1384,6 +1462,7 @@ const make = Effect.gen(function* () {
       type: "thread.settle",
       commandId: input.commandId,
       threadId: input.threadId,
+      ...(input.force === undefined ? {} : { force: input.force }),
     });
     return { sequence: result.sequence };
   });
@@ -2076,6 +2155,7 @@ export const layer: Layer.Layer<
 > = Layer.effect(ThreadManagementService, make).pipe(
   Layer.provide(layerLegacyV1ThreadImporterNoop),
   Layer.provide(layerThreadWorktreeRestoreNoop),
+  Layer.provide(layerWorktreeSettleGuardNoop),
   Layer.provide(ThreadCommandExecutor.layer),
 );
 
@@ -2084,6 +2164,7 @@ export const layerWithLegacyImporter: Layer.Layer<
   never,
   | LegacyV1ThreadImporter.LegacyV1ThreadImporter
   | ThreadWorktreeRestore
+  | WorktreeSettleGuard
   | Orchestrator.OrchestratorV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | ServerSettings.ServerSettingsService

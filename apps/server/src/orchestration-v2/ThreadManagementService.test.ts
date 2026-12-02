@@ -43,6 +43,11 @@ import {
   ThreadWorktreeRestore,
   WorktreeRecreateError,
 } from "../workspace/restoreMissingWorktree.ts";
+import {
+  WorktreeSettleBlockedError,
+  WorktreeSettleGuard,
+  layerWorktreeSettleGuardNoop,
+} from "../workspace/worktreeSettleGuard.ts";
 
 it("stamps authoritative provenance on commands that create threads or messages", () => {
   const command: OrchestrationV2Command = {
@@ -227,6 +232,7 @@ it.effect.each([
   const threadId = ThreadId.make("thread:thread-management:worktree-gone");
   const dispatched: Array<string> = [];
   const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
+    Layer.provide(layerWorktreeSettleGuardNoop),
     Layer.provide(
       Layer.succeed(ThreadWorktreeRestore, {
         takeRecreated: () => Effect.undefined,
@@ -1416,5 +1422,163 @@ it.effect(
         expect((yield* Fiber.join(f)).threadId).toBe("f");
         expect(yield* Queue.size(started)).toBe(0);
       }).pipe(Effect.provide(layerTest));
+    }),
+);
+
+it.effect(
+  "settleThread blocks dirty or unmerged worktrees unless force is true, and allows clean or non-worktree threads",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:settle-guard");
+      const projectId = ProjectId.make("project:settle-guard");
+      const dispatched: Array<OrchestrationV2Command> = [];
+      let worktreePath: string | null = "/worktrees/dirty";
+      let activeRunId: RunId | null = null;
+      let blocked: { uncommittedFileCount: number; unmergedCommitCount: number } | null = {
+        uncommittedFileCount: 2,
+        unmergedCommitCount: 0,
+      };
+
+      const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
+        Layer.provide(
+          Layer.succeed(WorktreeSettleGuard, {
+            assertCanSettle: (input) =>
+              blocked === null || input.worktreePath === null
+                ? Effect.void
+                : Effect.fail(
+                    new WorktreeSettleBlockedError({
+                      threadId: input.threadId,
+                      worktreePath: input.worktreePath,
+                      ...blocked,
+                    }),
+                  ),
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(ThreadWorktreeRestore, {
+            restore: () => Effect.void,
+            takeRecreated: () => Effect.undefined,
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+            ensureTranscript: () =>
+              Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+          }),
+        ),
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: () =>
+              Effect.succeed({
+                id: threadId,
+                projectId,
+                deletedAt: null,
+                worktreePath,
+                settledOverride: null,
+                activeRunId,
+                pullRequests: [],
+              } as never),
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  worktreePath,
+                  settledOverride: null,
+                  pullRequests: [],
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "test",
+                  },
+                },
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command as OrchestrationV2Command);
+                return { sequence: dispatched.length, storedEvents: [] } as never;
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+
+      const threads = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+
+      // Dirty worktree blocks when force is omitted.
+      const dirtyFailure = yield* threads
+        .settleThread({
+          threadId,
+          commandId: CommandId.make("cmd:settle-dirty"),
+          byOwnAgent: false,
+        })
+        .pipe(Effect.flip);
+      expect(dirtyFailure._tag).toBe("OrchestratorCommandRejectedError");
+      if (dirtyFailure._tag === "OrchestratorCommandRejectedError") {
+        expect(dirtyFailure.cause).toContain("2 uncommitted files");
+        expect(dirtyFailure.cause).toContain("/worktrees/dirty");
+      }
+      expect(dispatched).toEqual([]);
+
+      // Unmerged commits block when force is false.
+      blocked = { uncommittedFileCount: 0, unmergedCommitCount: 3 };
+      const unmergedFailure = yield* threads
+        .settleThread({
+          threadId,
+          commandId: CommandId.make("cmd:settle-unmerged"),
+          byOwnAgent: false,
+          force: false,
+        })
+        .pipe(Effect.flip);
+      expect(unmergedFailure._tag).toBe("OrchestratorCommandRejectedError");
+      if (unmergedFailure._tag === "OrchestratorCommandRejectedError") {
+        expect(unmergedFailure.cause).toContain("3 unmerged commits");
+      }
+      expect(dispatched).toEqual([]);
+
+      // Own-agent active turn settle rejects immediately when dirty/unmerged.
+      activeRunId = RunId.make("run:active");
+      const activeAgentFailure = yield* threads
+        .settleThread({
+          threadId,
+          commandId: CommandId.make("cmd:settle-own-agent"),
+          byOwnAgent: true,
+        })
+        .pipe(Effect.flip);
+      expect(activeAgentFailure._tag).toBe("OrchestratorCommandRejectedError");
+      activeRunId = null;
+
+      // force: true bypasses the guard and settles.
+      const forced = yield* threads.settleThread({
+        threadId,
+        commandId: CommandId.make("cmd:settle-force"),
+        byOwnAgent: false,
+        force: true,
+      });
+      expect(forced).toEqual({ sequence: 1 });
+      expect(dispatched[0]).toMatchObject({ type: "thread.settle", force: true });
+
+      // Clean worktree settles normally without force.
+      blocked = null;
+      const clean = yield* threads.settleThread({
+        threadId,
+        commandId: CommandId.make("cmd:settle-clean"),
+        byOwnAgent: false,
+      });
+      expect(clean).toEqual({ sequence: 2 });
+
+      // Thread without a worktreePath settles normally.
+      worktreePath = null;
+      blocked = { uncommittedFileCount: 5, unmergedCommitCount: 5 };
+      const noWorktree = yield* threads.settleThread({
+        threadId,
+        commandId: CommandId.make("cmd:settle-no-worktree"),
+        byOwnAgent: false,
+      });
+      expect(noWorktree).toEqual({ sequence: 3 });
     }),
 );

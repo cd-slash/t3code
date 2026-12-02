@@ -1811,3 +1811,78 @@ it.effect(
     );
   },
 );
+
+it.effect("t3_thread_organize settle forwards force and surfaces worktree guard rejections", () => {
+  const settleCalls: Array<{ readonly threadId: ThreadId; readonly force?: boolean }> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (args: Record<string, unknown>) =>
+      server
+        .callTool({ name: "t3_thread_organize", arguments: args })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+    const blocked = yield* call({ action: "settle", threadId: "guarded-thread" });
+    expect(declaredFailure(blocked)).toMatchObject({
+      code: "orchestration_error",
+      message: expect.stringContaining("1 uncommitted file"),
+    });
+
+    const forced = yield* call({ action: "settle", threadId: "guarded-thread", force: true });
+    expect(forced.isError).toBe(false);
+    expect(forced.structuredContent).toEqual({ sequence: 9 });
+    expect(settleCalls).toEqual([
+      { threadId: ThreadId.make("guarded-thread") },
+      { threadId: ThreadId.make("guarded-thread"), force: true },
+    ]);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "full-access" }),
+              ),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: ThreadId.make("guarded-thread"),
+                  projectId: "proj-1",
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  deletedAt: null,
+                },
+              } as never),
+            settleThread: (input) =>
+              Effect.gen(function* () {
+                settleCalls.push({
+                  threadId: input.threadId,
+                  ...(input.force === undefined ? {} : { force: input.force }),
+                });
+                if (input.force !== true) {
+                  return yield* new OrchestratorCommandRejectedError({
+                    commandId: input.commandId,
+                    commandType: "thread.settle",
+                    cause:
+                      "Cannot settle thread: worktree /worktrees/guarded has 1 uncommitted file. Commit or discard your changes first, or pass force: true to settle anyway.",
+                  });
+                }
+                return { sequence: 9 };
+              }),
+          }),
+        ),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+      ),
+    ),
+  );
+});

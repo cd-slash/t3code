@@ -37,6 +37,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { inspectWorktreeForSettle } from "../workspace/worktreeSettleGuard.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
@@ -389,12 +390,55 @@ export const make = Effect.gen(function* () {
         isAutoSettlementCandidate(thread, nowMs),
     );
 
+    const isWorktreeBlocked = Effect.fnUntraced(function* (
+      thread: (typeof candidates)[number],
+      pullRequest: SettlementPullRequest | null,
+    ) {
+      const worktreePath = thread.worktreePath;
+      if (worktreePath === null) return false;
+      if (thread.lineage.parentThreadId !== null) {
+        const parentInSweep = threads.find(
+          (candidate) => candidate.id === thread.lineage.parentThreadId,
+        );
+        const parent =
+          parentInSweep ??
+          (yield* projections
+            .getThread(thread.lineage.parentThreadId)
+            .pipe(Effect.catchCause(() => Effect.succeed(null))));
+        if (parent?.worktreePath === worktreePath) return false;
+      }
+      const links = settlementPullRequestLinks(thread.pullRequests ?? []);
+      const mergedPullRequest =
+        pullRequest?.state === "merged" ||
+        (!links.some((link) => link.snapshot === null || link.snapshot.state === "open") &&
+          links.some((link) => link.snapshot?.state === "merged"));
+      const blocked = yield* inspectWorktreeForSettle({
+        git,
+        fileSystem,
+        path,
+        worktreePath,
+        mergedPullRequest,
+      });
+      if (blocked !== null) {
+        yield* Effect.logDebug(
+          "automatic thread settlement skipped: worktree is not clean/merged",
+          {
+            threadId: thread.id,
+            ...blocked,
+          },
+        );
+        return true;
+      }
+      return false;
+    });
+
     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         if (isDelegatedAppThread(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+          if (yield* isWorktreeBlocked(thread, pullRequest)) return null;
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
           // here, so it settles once its own work is done. Neither runs its own lookup.
@@ -424,6 +468,7 @@ export const make = Effect.gen(function* () {
         if (settledAt === null) return thread;
         // A terminal still running a program keeps its thread open; a later sweep settles it.
         if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+        if (yield* isWorktreeBlocked(thread, pullRequest)) return null;
         const uuid = yield* random.uuidV4();
         yield* orchestrator.dispatch({
           type: "thread.auto-settle",
